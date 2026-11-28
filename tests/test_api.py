@@ -183,9 +183,28 @@ def test_admin_api_and_ota_model_activation(client):
     assert manifest["active_version"] == "v2"
     assert manifest["active_model"]["release_notes"] == "Improved tone"
 
-    # Admin user list + cascade delete
+    # Admin user list, analytics, password reset, data wipe, cascade delete
     users = client.get("/admin/users", headers=adm).json()["users"]
     assert len(users) == 1
+
+    analytics = client.get("/admin/analytics", headers=adm).json()
+    assert analytics["new_users_last_7d"] >= 1
+
+    rst = client.post(
+        f"/admin/users/{uid}/reset-password",
+        headers=adm,
+        json={"new_password": "newpassword123"},
+    )
+    assert rst.status_code == 200
+    assert (
+        client.post(
+            "/auth/login",
+            json={"email": "alpha@example.com", "password": "newpassword123"},
+        ).status_code
+        == 200
+    )
+
+    assert client.delete(f"/admin/users/{uid}/data", headers=adm).status_code == 200
     assert client.delete(f"/admin/users/{uid}", headers=adm).status_code == 200
     assert client.get("/admin/overview", headers=adm).json()["counts"]["users"] == 0
 

@@ -962,3 +962,78 @@ def admin_delete_model(version: str):
     with get_db() as conn:
         conn.execute("DELETE FROM models WHERE version = ?", (version,))
     return {"deleted": version}
+
+
+class AdminPasswordReset(BaseModel):
+    new_password: str
+
+
+class AdminLlmTest(BaseModel):
+    prompt: str = "Say hello in one short sentence."
+
+
+@app.get("/admin/analytics", dependencies=[Depends(verify_admin_key)])
+def admin_analytics():
+    with get_db() as conn:
+        mood_rows = conn.execute("SELECT mood FROM moods").fetchall()
+        msg_rows = conn.execute("SELECT timestamp FROM messages ORDER BY id DESC LIMIT 500").fetchall()
+        user_rows = conn.execute("SELECT created_at FROM users").fetchall()
+
+    mood_counts = dict(Counter(r[0] for r in mood_rows))
+
+    now = datetime.now(timezone.utc)
+    def within_days(ts: str, days: int) -> bool:
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return (now - dt).total_seconds() <= days * 86400
+        except Exception:
+            return False
+
+    msgs_7d = sum(1 for r in msg_rows if within_days(r[0], 7))
+    users_7d = sum(1 for r in user_rows if within_days(r[0], 7))
+    return {
+        "mood_distribution": mood_counts,
+        "messages_last_7d": msgs_7d,
+        "new_users_last_7d": users_7d,
+    }
+
+
+@app.post("/admin/users/{user_id}/reset-password", dependencies=[Depends(verify_admin_key)])
+def admin_reset_password(user_id: str, req: AdminPasswordReset):
+    if len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    pw_hash = hash_password(req.new_password)
+    with get_db() as conn:
+        cur = conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (pw_hash, user_id),
+        )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"updated": user_id}
+
+
+@app.delete("/admin/users/{user_id}/data", dependencies=[Depends(verify_admin_key)])
+def admin_wipe_user_data(user_id: str):
+    with get_db() as conn:
+        conn.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM moods WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM journal WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
+    return {"wiped_data_for": user_id}
+
+
+@app.post("/admin/test-llm", dependencies=[Depends(verify_admin_key)])
+async def admin_test_llm(req: AdminLlmTest):
+    reply = await generate_llm_reply(
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": req.prompt},
+        ],
+        timeout=30.0,
+    )
+    return {
+        "provider": active_llm_provider(),
+        "model": HF_CHAT_MODEL if active_llm_provider() == "huggingface" else MODEL_NAME,
+        "reply": reply,
+    }
