@@ -7,6 +7,8 @@ import httpx
 
 
 def _load_dotenv_file():
+    if os.getenv("DISABLE_DOTENV") == "1":
+        return
     env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     if not os.path.exists(env_path):
         return

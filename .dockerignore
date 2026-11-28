@@ -9,3 +9,6 @@ companion.db
 venv/
 DEPLOY.md
 render.yaml
+tests/
+.github/
+requirements-dev.txt
