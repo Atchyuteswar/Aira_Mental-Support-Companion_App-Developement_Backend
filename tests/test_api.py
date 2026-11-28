@@ -208,6 +208,12 @@ def test_admin_api_and_ota_model_activation(client):
     assert client.delete(f"/admin/users/{uid}", headers=adm).status_code == 200
     assert client.get("/admin/overview", headers=adm).json()["counts"]["users"] == 0
 
+    # Live logs endpoint
+    logs_resp = client.get("/admin/logs", headers=adm)
+    assert logs_resp.status_code == 200
+    assert logs_resp.json()["total_buffered"] >= 1
+    assert client.delete("/admin/logs", headers=adm).status_code == 200
+
 
 def test_turso_hrana_codec_and_pipeline():
     import db

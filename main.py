@@ -1,8 +1,9 @@
 import logging
 import os
 import secrets
+import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import List, Literal, Optional
 
@@ -18,7 +19,74 @@ from db import IS_REMOTE_DB, db_backend_name, get_db, init_db
 from safety import run_safety_gate
 
 logger = logging.getLogger("companion")
-app = FastAPI(title="AI Companion API", version="2.1.0")
+app = FastAPI(title="AI Companion API", version="2.2.0")
+
+# --- Live Activity Log Ring Buffer (metadata only — never logs user PII or message text) ---
+SERVER_START_TIME = time.time()
+ACTIVITY_LOGS: deque = deque(maxlen=250)
+
+
+def record_log(
+    level: Literal["info", "warn", "error"],
+    source: str,
+    message: str,
+    method: str = "",
+    path: str = "",
+    status: int = 0,
+    duration_ms: int = 0,
+):
+    ACTIVITY_LOGS.appendleft(
+        {
+            "id": str(uuid.uuid4())[:8],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "source": source,
+            "message": message,
+            "method": method,
+            "path": path,
+            "status": status,
+            "duration_ms": duration_ms,
+        }
+    )
+
+
+@app.middleware("http")
+async def activity_log_middleware(request: Request, call_next):
+    path = request.url.path
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if not path.startswith("/admin/logs"):
+            level: Literal["info", "warn", "error"] = (
+                "error"
+                if response.status_code >= 500
+                else "warn"
+                if response.status_code >= 400
+                else "info"
+            )
+            record_log(
+                level=level,
+                source="http",
+                message=f"{request.method} {path} -> {response.status_code}",
+                method=request.method,
+                path=path,
+                status=response.status_code,
+                duration_ms=elapsed_ms,
+            )
+        return response
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        record_log(
+            level="error",
+            source="http",
+            message=f"{request.method} {path} -> unhandled error: {type(exc).__name__}",
+            method=request.method,
+            path=path,
+            status=500,
+            duration_ms=elapsed_ms,
+        )
+        raise
 
 # --- CORS ---
 ALLOWED_ORIGINS = [
@@ -130,6 +198,11 @@ def seed_default_models():
 
 
 seed_default_models()
+record_log(
+    "info",
+    "system",
+    f"Backend booted (db={db_backend_name()}, hf_proxy={'ready' if HF_TOKEN else 'missing'})",
+)
 
 
 def get_all_models() -> list[dict]:
@@ -1037,3 +1110,66 @@ async def admin_test_llm(req: AdminLlmTest):
         "model": HF_CHAT_MODEL if active_llm_provider() == "huggingface" else MODEL_NAME,
         "reply": reply,
     }
+
+
+@app.get("/admin/logs", dependencies=[Depends(verify_admin_key)])
+def admin_get_logs(limit: int = 100, level: str = "all"):
+    items = list(ACTIVITY_LOGS)
+    if level in ("info", "warn", "error"):
+        items = [x for x in items if x["level"] == level]
+    return {
+        "uptime_seconds": int(time.time() - SERVER_START_TIME),
+        "total_buffered": len(ACTIVITY_LOGS),
+        "logs": items[: max(1, min(limit, 250))],
+    }
+
+
+@app.delete("/admin/logs", dependencies=[Depends(verify_admin_key)])
+def admin_clear_logs():
+    ACTIVITY_LOGS.clear()
+    record_log("info", "admin", "Activity logs cleared")
+    return {"cleared": True}
+
+
+@app.get("/admin/model-health", dependencies=[Depends(verify_admin_key)])
+async def admin_model_health():
+    models = get_all_models()
+    active = next((m for m in models if m["is_active"]), None)
+    if not active:
+        return {"reachable": False, "error": "No active model configured"}
+
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            resp = await client.head(active["url"], headers=headers)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        size_bytes = int(resp.headers.get("content-length", "0") or "0")
+        ok = resp.status_code < 400
+        record_log(
+            "info" if ok else "warn",
+            "model",
+            f"Model {active['version']} HEAD check -> {resp.status_code} ({elapsed_ms}ms)",
+            status=resp.status_code,
+            duration_ms=elapsed_ms,
+        )
+        return {
+            "version": active["version"],
+            "filename": active["filename"],
+            "url": active["url"],
+            "reachable": ok,
+            "http_status": resp.status_code,
+            "latency_ms": elapsed_ms,
+            "size_mb": round(size_bytes / (1024 * 1024)) if size_bytes else active["size_mb"],
+            "hf_token_configured": bool(HF_TOKEN),
+        }
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        record_log("error", "model", f"Model {active['version']} health check failed: {type(exc).__name__}")
+        return {
+            "version": active["version"],
+            "reachable": False,
+            "latency_ms": elapsed_ms,
+            "error": str(exc),
+            "hf_token_configured": bool(HF_TOKEN),
+        }
