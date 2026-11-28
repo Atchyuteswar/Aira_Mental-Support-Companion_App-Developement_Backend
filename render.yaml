@@ -20,6 +20,6 @@ services:
       - key: LLM_PROVIDER
         value: huggingface
       - key: HF_CHAT_MODEL
-        value: Qwen/Qwen2.5-3B-Instruct
+        value: Atchyuteswar/ai-companion-qwen2.5-3b
       - key: ALLOWED_ORIGINS
         value: http://localhost:3001,http://127.0.0.1:3001

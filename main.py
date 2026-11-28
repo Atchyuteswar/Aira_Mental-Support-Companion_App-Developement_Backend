@@ -45,7 +45,7 @@ HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
 LLM_API_URL = os.getenv("LLM_API_URL", "").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "Qwen/Qwen2.5-3B-Instruct").strip()
+HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "Atchyuteswar/ai-companion-qwen2.5-3b").strip()
 HF_ROUTER_URL = os.getenv(
     "HF_ROUTER_URL", "https://router.huggingface.co/v1/chat/completions"
 ).strip()
