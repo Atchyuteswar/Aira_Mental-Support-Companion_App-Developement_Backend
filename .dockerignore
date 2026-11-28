@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+secret.key
+companion.db
+*.db
+.git/
+.venv/
+venv/
+DEPLOY.md
+render.yaml
