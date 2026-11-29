@@ -547,12 +547,22 @@ def _query_user_storage_usage(conn, user_id: str) -> dict:
         """,
         (user_id,),
     ).fetchone()
+    safety_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(
+            LENGTH(user_id) + LENGTH(warning_signs) + LENGTH(coping_steps) +
+            LENGTH(trusted_contacts) + LENGTH(safe_places) + LENGTH(updated_at)
+        ), 0)
+        FROM safety_plans WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchone()
 
     msg_count, msg_bytes = int(msg_row[0] or 0), int(msg_row[1] or 0)
     mem_count, mem_bytes = int(mem_row[0] or 0), int(mem_row[1] or 0)
     jrnl_count, jrnl_bytes = int(jrnl_row[0] or 0), int(jrnl_row[1] or 0)
     mood_count, mood_bytes = int(mood_row[0] or 0), int(mood_row[1] or 0)
-    prof_bytes = int(prof_row[0] or 0)
+    prof_bytes = int(prof_row[0] or 0) + int(safety_row[0] or 0)
 
     used_bytes = msg_bytes + mem_bytes + jrnl_bytes + mood_bytes + prof_bytes
     limit_bytes = max(1, USER_STORAGE_LIMIT_BYTES)
