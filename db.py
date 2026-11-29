@@ -320,6 +320,25 @@ def init_db():
                 updated_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS safety_plans (
+                user_id TEXT PRIMARY KEY,
+                warning_signs TEXT NOT NULL DEFAULT '',
+                coping_steps TEXT NOT NULL DEFAULT '',
+                trusted_contacts TEXT NOT NULL DEFAULT '',
+                safe_places TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+        """)
+        # Safe additive column migrations for existing databases
+        for alter_sql in (
+            "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE moods ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'",
+        ):
+            try:
+                conn.execute(alter_sql)
+            except Exception:
+                pass
 
 
 def db_backend_name() -> str:

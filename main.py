@@ -321,6 +321,7 @@ class MoodSyncItem(BaseModel):
     id: str
     mood: Literal["calm", "happy", "anxious", "low", "overwhelmed"]
     note: Optional[str] = None
+    tags: List[str] = []
     timestamp: str
 
 
@@ -345,6 +346,21 @@ class MemoryCreateRequest(BaseModel):
     user_id: str = ""
     category: Literal["preference", "goal", "context"] = "context"
     fact: str
+    pinned: bool = False
+
+
+class MemoryUpdateRequest(BaseModel):
+    fact: Optional[str] = None
+    category: Optional[Literal["preference", "goal", "context"]] = None
+    pinned: Optional[bool] = None
+
+
+class SafetyPlanRequest(BaseModel):
+    user_id: str = ""
+    warning_signs: str = ""
+    coping_steps: str = ""
+    trusted_contacts: str = ""
+    safe_places: str = ""
 
 
 class UserProfileRequest(BaseModel):
@@ -408,13 +424,83 @@ def get_full_history(user_id: str, limit: int = 100) -> list:
 def get_user_memories(user_id: str) -> list:
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, category, fact, created_at FROM memories WHERE user_id = ? ORDER BY id DESC",
+            "SELECT id, category, fact, created_at, pinned FROM memories WHERE user_id = ? ORDER BY pinned DESC, id DESC",
             (user_id,),
         ).fetchall()
     return [
-        {"id": r[0], "category": r[1], "fact": decrypt(r[2]), "created_at": r[3]}
+        {
+            "id": r[0],
+            "category": r[1],
+            "fact": decrypt(r[2]),
+            "created_at": r[3],
+            "pinned": bool(r[4]),
+        }
         for r in rows
     ]
+
+
+def get_user_safety_plan(user_id: str) -> Optional[dict]:
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT warning_signs, coping_steps, trusted_contacts, safe_places, updated_at
+            FROM safety_plans WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "warning_signs": decrypt(row[0]) if row[0] else "",
+        "coping_steps": decrypt(row[1]) if row[1] else "",
+        "trusted_contacts": decrypt(row[2]) if row[2] else "",
+        "safe_places": decrypt(row[3]) if row[3] else "",
+        "updated_at": row[4],
+    }
+
+
+def upsert_user_safety_plan(user_id: str, req: SafetyPlanRequest) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    enc_warn = encrypt(req.warning_signs.strip()) if req.warning_signs.strip() else ""
+    enc_cope = encrypt(req.coping_steps.strip()) if req.coping_steps.strip() else ""
+    enc_contacts = encrypt(req.trusted_contacts.strip()) if req.trusted_contacts.strip() else ""
+    enc_places = encrypt(req.safe_places.strip()) if req.safe_places.strip() else ""
+    incoming_bytes = (
+        len(user_id) + len(enc_warn) + len(enc_cope) + len(enc_contacts) + len(enc_places) + len(now)
+    )
+    with get_db() as conn:
+        existing = conn.execute(
+            """
+            SELECT COALESCE(LENGTH(user_id) + LENGTH(warning_signs) + LENGTH(coping_steps) +
+                            LENGTH(trusted_contacts) + LENGTH(safe_places) + LENGTH(updated_at), 0)
+            FROM safety_plans WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+        existing_bytes = int(existing[0] or 0) if existing else 0
+        enforce_storage_quota(conn, user_id, incoming_bytes, subtract_bytes=existing_bytes)
+        conn.execute(
+            """
+            INSERT INTO safety_plans (
+                user_id, warning_signs, coping_steps, trusted_contacts, safe_places, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                warning_signs = excluded.warning_signs,
+                coping_steps = excluded.coping_steps,
+                trusted_contacts = excluded.trusted_contacts,
+                safe_places = excluded.safe_places,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, enc_warn, enc_cope, enc_contacts, enc_places, now),
+        )
+    return {
+        "warning_signs": req.warning_signs.strip(),
+        "coping_steps": req.coping_steps.strip(),
+        "trusted_contacts": req.trusted_contacts.strip(),
+        "safe_places": req.safe_places.strip(),
+        "updated_at": now,
+    }
 
 
 def _query_user_storage_usage(conn, user_id: str) -> dict:
@@ -501,16 +587,18 @@ def get_user_storage_usage(user_id: str) -> dict:
 
 def _prune_user_memories_if_needed(conn, user_id: str) -> int:
     rows = conn.execute(
-        "SELECT id, fact FROM memories WHERE user_id = ? ORDER BY id ASC",
+        "SELECT id, fact, pinned FROM memories WHERE user_id = ? ORDER BY id ASC",
         (user_id,),
     ).fetchall()
     excess = len(rows) - MAX_USER_MEMORIES
     if excess <= 0:
         return 0
-    # Prefer pruning oldest auto-generated past-chat memories first
+    # Never prune pinned memories; prefer pruning oldest auto-generated past-chat memories first
     auto_ids = []
     other_ids = []
-    for row_id, enc_fact in rows:
+    for row_id, enc_fact, pinned in rows:
+        if pinned:
+            continue
         plain = decrypt(enc_fact)
         if plain.startswith("Past chat ("):
             auto_ids.append(row_id)
@@ -934,6 +1022,7 @@ def delete_me(authed: dict = Depends(require_user)):
         conn.execute("DELETE FROM journal WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM memories WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM safety_plans WHERE user_id = ?", (uid,))
         cur = conn.execute("DELETE FROM users WHERE id = ?", (uid,))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="User not found")
@@ -1092,23 +1181,25 @@ def sync_moods(req: MoodSyncRequest, authed: Optional[dict] = Depends(get_option
             m.id,
             m.mood,
             encrypt(m.note) if m.note else None,
+            json.dumps([t.strip() for t in (m.tags or []) if t.strip()][:6]),
             m.timestamp,
         )
         for m in req.moods
     ]
     incoming_bytes = sum(
-        len(r[0]) + len(r[1]) + len(r[2]) + (len(r[3]) if r[3] else 0) + len(r[4])
+        len(r[0]) + len(r[1]) + len(r[2]) + (len(r[3]) if r[3] else 0) + len(r[4]) + len(r[5])
         for r in rows
     )
     with get_db() as conn:
         enforce_storage_quota(conn, uid, incoming_bytes)
         conn.executemany(
             """
-            INSERT INTO moods (user_id, client_id, mood, note, timestamp)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO moods (user_id, client_id, mood, note, tags, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, client_id) DO UPDATE SET
                 mood = excluded.mood,
-                note = COALESCE(excluded.note, moods.note)
+                note = COALESCE(excluded.note, moods.note),
+                tags = excluded.tags
             """,
             rows,
         )
@@ -1120,20 +1211,27 @@ def get_moods(user_id: str, limit: int = 50, authed: Optional[dict] = Depends(ge
     uid = resolve_user_id(user_id, authed)
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT client_id, mood, note, timestamp FROM moods WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            "SELECT client_id, mood, note, tags, timestamp FROM moods WHERE user_id = ? ORDER BY id DESC LIMIT ?",
             (uid, limit),
         ).fetchall()
-    return {
-        "moods": [
+    result = []
+    for r in rows:
+        try:
+            tags = json.loads(r[3]) if r[3] else []
+            if not isinstance(tags, list):
+                tags = []
+        except Exception:
+            tags = []
+        result.append(
             {
                 "id": r[0],
                 "mood": r[1],
                 "note": decrypt(r[2]) if r[2] else None,
-                "timestamp": r[3],
+                "tags": tags,
+                "timestamp": r[4],
             }
-            for r in rows
-        ]
-    }
+        )
+    return {"moods": result}
 
 
 @app.delete("/moods/{user_id}", dependencies=[Depends(verify_app_secret)])
@@ -1163,8 +1261,8 @@ def add_memory(req: MemoryCreateRequest, authed: Optional[dict] = Depends(get_op
     with get_db() as conn:
         enforce_storage_quota(conn, uid, incoming_bytes, auto_prune_messages=True)
         memory_id = conn.insert_returning_id(
-            "INSERT INTO memories (user_id, category, fact, created_at) VALUES (?, ?, ?, ?)",
-            (uid, req.category, enc_fact, now),
+            "INSERT INTO memories (user_id, category, fact, created_at, pinned) VALUES (?, ?, ?, ?, ?)",
+            (uid, req.category, enc_fact, now, 1 if req.pinned else 0),
         )
         _prune_user_memories_if_needed(conn, uid)
     return {
@@ -1173,6 +1271,42 @@ def add_memory(req: MemoryCreateRequest, authed: Optional[dict] = Depends(get_op
             "category": req.category,
             "fact": fact,
             "created_at": now,
+            "pinned": bool(req.pinned),
+        }
+    }
+
+
+@app.patch("/memories/{user_id}/{memory_id}", dependencies=[Depends(verify_app_secret)])
+def update_memory(
+    user_id: str,
+    memory_id: int,
+    req: MemoryUpdateRequest,
+    authed: Optional[dict] = Depends(get_optional_user),
+):
+    uid = resolve_user_id(user_id, authed)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, category, fact, created_at, pinned FROM memories WHERE id = ? AND user_id = ?",
+            (memory_id, uid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        next_cat = req.category if req.category is not None else row[1]
+        next_fact = req.fact.strip() if req.fact is not None else decrypt(row[2])
+        if not next_fact:
+            raise HTTPException(status_code=400, detail="Memory fact cannot be empty")
+        next_pinned = bool(req.pinned) if req.pinned is not None else bool(row[4])
+        conn.execute(
+            "UPDATE memories SET category = ?, fact = ?, pinned = ? WHERE id = ? AND user_id = ?",
+            (next_cat, encrypt(next_fact), 1 if next_pinned else 0, memory_id, uid),
+        )
+    return {
+        "memory": {
+            "id": memory_id,
+            "category": next_cat,
+            "fact": next_fact,
+            "created_at": row[3],
+            "pinned": next_pinned,
         }
     }
 
@@ -1215,6 +1349,20 @@ def save_profile(req: UserProfileRequest, authed: Optional[dict] = Depends(get_o
         f"Saved personalization profile for {uid[:8]} (onboarded={profile['onboarding_completed']})",
     )
     return {"profile": profile}
+
+
+# --- Personal Safety Plan ---
+@app.get("/safety-plan/{user_id}", dependencies=[Depends(verify_app_secret)])
+def get_safety_plan(user_id: str, authed: Optional[dict] = Depends(get_optional_user)):
+    uid = resolve_user_id(user_id, authed)
+    return {"safety_plan": get_user_safety_plan(uid)}
+
+
+@app.post("/safety-plan", dependencies=[Depends(verify_app_secret)])
+def save_safety_plan(req: SafetyPlanRequest, authed: Optional[dict] = Depends(get_optional_user)):
+    uid = resolve_user_id(req.user_id, authed)
+    plan = upsert_user_safety_plan(uid, req)
+    return {"safety_plan": plan}
 
 
 # --- AI Insights & Summary ---
@@ -1366,6 +1514,12 @@ def admin_overview():
         profiles_count = conn.execute(
             "SELECT COUNT(*) FROM user_profiles WHERE onboarding_completed = 1"
         ).fetchone()[0]
+        safety_plans_count = conn.execute(
+            "SELECT COUNT(*) FROM safety_plans"
+        ).fetchone()[0]
+        pinned_memories_count = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE pinned = 1"
+        ).fetchone()[0]
     models = get_all_models()
     active = next((m for m in models if m["is_active"]), None)
     return {
@@ -1379,6 +1533,8 @@ def admin_overview():
             "journal": journal_count,
             "memories": memories_count,
             "profiles": profiles_count,
+            "safety_plans": safety_plans_count,
+            "pinned_memories": pinned_memories_count,
         },
         "active_model": active,
     }
@@ -1426,6 +1582,7 @@ def admin_delete_user(user_id: str):
         conn.execute("DELETE FROM journal WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM safety_plans WHERE user_id = ?", (user_id,))
         cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="User not found")
@@ -1803,21 +1960,35 @@ def admin_user_summary(user_id: str):
             (user_id,),
         ).fetchone()
         mood_rows = conn.execute(
-            "SELECT mood, timestamp FROM moods WHERE user_id = ? ORDER BY id DESC",
+            "SELECT mood, timestamp, tags FROM moods WHERE user_id = ? ORDER BY id DESC",
             (user_id,),
         ).fetchall()
         mem_rows = conn.execute(
-            "SELECT category FROM memories WHERE user_id = ?",
+            "SELECT category, pinned FROM memories WHERE user_id = ?",
             (user_id,),
         ).fetchall()
         jrnl_last = conn.execute(
             "SELECT updated_at FROM journal WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1",
             (user_id,),
         ).fetchone()
+        has_safety_plan = bool(
+            conn.execute(
+                "SELECT 1 FROM safety_plans WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        )
         storage = _query_user_storage_usage(conn, user_id)
 
     mood_breakdown = dict(Counter(r[0] for r in mood_rows))
+    tag_counter: Counter = Counter()
+    for r in mood_rows:
+        try:
+            for t in json.loads(r[2]) if r[2] else []:
+                if isinstance(t, str) and t.strip():
+                    tag_counter[t.strip()] += 1
+        except Exception:
+            pass
     memory_categories = dict(Counter(r[0] for r in mem_rows))
+    pinned_memories = sum(1 for r in mem_rows if r[1])
     prof = get_user_profile(user_id)
     return {
         "user": {
@@ -1830,7 +2001,10 @@ def admin_user_summary(user_id: str):
         "last_mood": {"mood": mood_rows[0][0], "timestamp": mood_rows[0][1]} if mood_rows else None,
         "last_journal_at": jrnl_last[0] if jrnl_last else None,
         "mood_breakdown": mood_breakdown,
+        "top_mood_tags": dict(tag_counter.most_common(6)),
         "memory_categories": memory_categories,
+        "pinned_memories": pinned_memories,
+        "has_safety_plan": has_safety_plan,
         "storage": storage,
         "profile": {
             "preferred_name": prof["preferred_name"],
@@ -1899,7 +2073,7 @@ def admin_db_stats():
     with get_db() as conn:
         conn.execute("SELECT 1").fetchone()
         tables = {}
-        for tbl in ("users", "messages", "moods", "journal", "memories", "user_profiles", "models"):
+        for tbl in ("users", "messages", "moods", "journal", "memories", "user_profiles", "safety_plans", "models"):
             tables[tbl] = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
     latency_ms = int((time.perf_counter() - t0) * 1000)
     return {
@@ -1920,7 +2094,7 @@ def admin_export_snapshot():
         mood_rows = conn.execute("SELECT mood FROM moods").fetchall()
         tables = {
             tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-            for tbl in ("users", "messages", "moods", "journal", "memories", "user_profiles", "models")
+            for tbl in ("users", "messages", "moods", "journal", "memories", "user_profiles", "safety_plans", "models")
         }
     return {
         "exported_at": datetime.now(timezone.utc).isoformat(),
