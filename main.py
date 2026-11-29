@@ -567,6 +567,19 @@ def enforce_storage_quota(
     )
 
 
+def has_profile_details(profile: Optional[dict]) -> bool:
+    if not profile:
+        return False
+    return bool(
+        (profile.get("preferred_name") or "").strip()
+        or (profile.get("pronouns") or "").strip()
+        or len(profile.get("focus_areas") or []) > 0
+        or (profile.get("about_me") or "").strip()
+        or (profile.get("coping_preferences") or "").strip()
+        or (profile.get("triggers_to_avoid") or "").strip()
+    )
+
+
 def get_user_profile(user_id: str) -> Optional[dict]:
     with get_db() as conn:
         row = conn.execute(
@@ -1396,6 +1409,7 @@ def admin_list_users():
                     "storage_limit_bytes": storage["limit_bytes"],
                     "storage_percent": storage["percent_used"],
                     "onboarding_completed": bool(prof and prof["onboarding_completed"]),
+                    "profile_filled": has_profile_details(prof),
                     "support_style": prof["support_style"] if prof else "warm",
                     "preferred_name": prof["preferred_name"] if prof else "",
                     "focus_areas": prof["focus_areas"] if prof else [],
@@ -1824,6 +1838,7 @@ def admin_user_summary(user_id: str):
             "focus_areas": prof["focus_areas"],
             "support_style": prof["support_style"],
             "onboarding_completed": prof["onboarding_completed"],
+            "profile_filled": has_profile_details(prof),
             "has_triggers": bool(prof["triggers_to_avoid"]),
             "has_coping": bool(prof["coping_preferences"]),
             "has_about_me": bool(prof["about_me"]),
