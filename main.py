@@ -485,7 +485,7 @@ def health_check():
         "status": "ok",
         "model": HF_CHAT_MODEL if provider == "huggingface" else MODEL_NAME,
         "llm_provider": provider,
-        "version": "2.1.0",
+        "version": "2.3.0",
         "database": db_backend_name(),
         "model_proxy_ready": bool(HF_TOKEN),
         "features": ["auth", "model_proxy", "sync", "moods", "memories", "insights", "chat", "journal"],
@@ -1043,6 +1043,23 @@ class AdminPasswordReset(BaseModel):
 
 class AdminLlmTest(BaseModel):
     prompt: str = "Say hello in one short sentence."
+    persona: str = "warm"
+    system_prompt: Optional[str] = None
+
+
+class AdminCreateUser(BaseModel):
+    email: str
+    password: str
+    display_name: str = ""
+
+
+class AdminUpdateUser(BaseModel):
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+
+
+class AdminSafetyTest(BaseModel):
+    text: str
 
 
 @app.get("/admin/analytics", dependencies=[Depends(verify_admin_key)])
@@ -1098,9 +1115,12 @@ def admin_wipe_user_data(user_id: str):
 
 @app.post("/admin/test-llm", dependencies=[Depends(verify_admin_key)])
 async def admin_test_llm(req: AdminLlmTest):
+    persona_key = req.persona if req.persona in PERSONA_INSTRUCTIONS else "warm"
+    base_sys = (req.system_prompt or "").strip() or SYSTEM_PROMPT
+    sys_msg = f"{base_sys} {PERSONA_INSTRUCTIONS[persona_key]}"
     reply = await generate_llm_reply(
         [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": sys_msg},
             {"role": "user", "content": req.prompt},
         ],
         timeout=30.0,
@@ -1108,6 +1128,7 @@ async def admin_test_llm(req: AdminLlmTest):
     return {
         "provider": active_llm_provider(),
         "model": HF_CHAT_MODEL if active_llm_provider() == "huggingface" else MODEL_NAME,
+        "persona": persona_key,
         "reply": reply,
     }
 
@@ -1173,3 +1194,247 @@ async def admin_model_health():
             "error": str(exc),
             "hf_token_configured": bool(HF_TOKEN),
         }
+
+
+@app.get("/admin/models/{version}/health", dependencies=[Depends(verify_admin_key)])
+async def admin_model_version_health(version: str):
+    model = get_model_by_version(version)
+    if not model:
+        raise HTTPException(status_code=404, detail="Model version not found")
+
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            resp = await client.head(model["url"], headers=headers)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        size_bytes = int(resp.headers.get("content-length", "0") or "0")
+        ok = resp.status_code < 400
+        record_log(
+            "info" if ok else "warn",
+            "model",
+            f"Model {version} probe -> {resp.status_code} ({elapsed_ms}ms)",
+            status=resp.status_code,
+            duration_ms=elapsed_ms,
+        )
+        return {
+            "version": model["version"],
+            "filename": model["filename"],
+            "url": model["url"],
+            "reachable": ok,
+            "http_status": resp.status_code,
+            "latency_ms": elapsed_ms,
+            "size_mb": round(size_bytes / (1024 * 1024)) if size_bytes else model["size_mb"],
+            "hf_token_configured": bool(HF_TOKEN),
+        }
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "version": model["version"],
+            "reachable": False,
+            "latency_ms": elapsed_ms,
+            "error": str(exc),
+            "hf_token_configured": bool(HF_TOKEN),
+        }
+
+
+@app.post("/admin/users", dependencies=[Depends(verify_admin_key)])
+def admin_create_user(req: AdminCreateUser):
+    email = req.email.strip().lower()
+    if "@" not in email or len(email) < 5:
+        raise HTTPException(status_code=400, detail="Enter a valid email address")
+    if len(req.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+
+    display_name = req.display_name.strip() or email.split("@")[0]
+    user_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    pw_hash = hash_password(req.password)
+
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Email is already registered")
+        conn.execute(
+            "INSERT INTO users (id, email, password_hash, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, email, pw_hash, display_name, now),
+        )
+    record_log("info", "admin", f"Created user account {email}")
+    return {
+        "user": {
+            "id": user_id,
+            "email": email,
+            "display_name": display_name,
+            "created_at": now,
+            "messages": 0,
+            "moods": 0,
+            "journal": 0,
+            "memories": 0,
+        }
+    }
+
+
+@app.patch("/admin/users/{user_id}", dependencies=[Depends(verify_admin_key)])
+def admin_update_user(user_id: str, req: AdminUpdateUser):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, email, display_name, created_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        new_email = req.email.strip().lower() if req.email is not None else row[1]
+        new_name = req.display_name.strip() if req.display_name is not None else row[2]
+        if "@" not in new_email or len(new_email) < 5:
+            raise HTTPException(status_code=400, detail="Enter a valid email address")
+        if new_email != row[1]:
+            dup = conn.execute(
+                "SELECT id FROM users WHERE email = ? AND id != ?",
+                (new_email, user_id),
+            ).fetchone()
+            if dup:
+                raise HTTPException(status_code=409, detail="Email is already in use")
+
+        conn.execute(
+            "UPDATE users SET email = ?, display_name = ? WHERE id = ?",
+            (new_email, new_name, user_id),
+        )
+    record_log("info", "admin", f"Updated user {user_id[:8]}")
+    return {
+        "user": {
+            "id": user_id,
+            "email": new_email,
+            "display_name": new_name,
+            "created_at": row[3],
+        }
+    }
+
+
+@app.get("/admin/users/{user_id}/summary", dependencies=[Depends(verify_admin_key)])
+def admin_user_summary(user_id: str):
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id, email, display_name, created_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        last_msg = conn.execute(
+            "SELECT timestamp FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        mood_rows = conn.execute(
+            "SELECT mood, timestamp FROM moods WHERE user_id = ? ORDER BY id DESC",
+            (user_id,),
+        ).fetchall()
+        mem_rows = conn.execute(
+            "SELECT category FROM memories WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        jrnl_last = conn.execute(
+            "SELECT updated_at FROM journal WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+
+    mood_breakdown = dict(Counter(r[0] for r in mood_rows))
+    memory_categories = dict(Counter(r[0] for r in mem_rows))
+    return {
+        "user": {
+            "id": user[0],
+            "email": user[1],
+            "display_name": user[2],
+            "created_at": user[3],
+        },
+        "last_message_at": last_msg[0] if last_msg else None,
+        "last_mood": {"mood": mood_rows[0][0], "timestamp": mood_rows[0][1]} if mood_rows else None,
+        "last_journal_at": jrnl_last[0] if jrnl_last else None,
+        "mood_breakdown": mood_breakdown,
+        "memory_categories": memory_categories,
+    }
+
+
+@app.post("/admin/test-safety", dependencies=[Depends(verify_admin_key)])
+async def admin_test_safety(req: AdminSafetyTest):
+    result = await run_safety_gate(req.text)
+    return {
+        "triggered": bool(result),
+        "reply": result["reply"] if result else None,
+        "resources": result["resources"] if result else [],
+    }
+
+
+@app.get("/admin/config", dependencies=[Depends(verify_admin_key)])
+def admin_config():
+    provider = active_llm_provider()
+    endpoint = ""
+    if provider == "openai" and LLM_API_URL:
+        endpoint = LLM_API_URL.split("/v1/")[0]
+    elif provider == "huggingface":
+        endpoint = HF_ROUTER_URL.split("/v1/")[0]
+    elif provider == "ollama":
+        endpoint = OLLAMA_URL.split("/api/")[0]
+
+    return {
+        "version": "2.3.0",
+        "uptime_seconds": int(time.time() - SERVER_START_TIME),
+        "database": db_backend_name(),
+        "is_remote_db": IS_REMOTE_DB,
+        "llm_provider": provider,
+        "model_name": HF_CHAT_MODEL if provider == "huggingface" else MODEL_NAME,
+        "llm_endpoint_host": endpoint,
+        "allowed_origins": ALLOWED_ORIGINS,
+        "personas": list(PERSONA_INSTRUCTIONS.keys()),
+        "flags": {
+            "hf_token": bool(HF_TOKEN),
+            "encryption_key_env": bool(os.getenv("ENCRYPTION_KEY", "").strip()),
+            "auth_secret_env": bool(os.getenv("AUTH_SECRET", "").strip()),
+            "app_shared_secret": bool(APP_SHARED_SECRET),
+            "admin_api_key": bool(ADMIN_API_KEY),
+            "llm_api_url": bool(LLM_API_URL),
+        },
+    }
+
+
+@app.get("/admin/db-stats", dependencies=[Depends(verify_admin_key)])
+def admin_db_stats():
+    t0 = time.perf_counter()
+    with get_db() as conn:
+        conn.execute("SELECT 1").fetchone()
+        tables = {}
+        for tbl in ("users", "messages", "moods", "journal", "memories", "models"):
+            tables[tbl] = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return {
+        "database": db_backend_name(),
+        "is_remote_db": IS_REMOTE_DB,
+        "latency_ms": latency_ms,
+        "tables": tables,
+        "total_rows": sum(tables.values()),
+    }
+
+
+@app.get("/admin/export", dependencies=[Depends(verify_admin_key)])
+def admin_export_snapshot():
+    with get_db() as conn:
+        users = conn.execute(
+            "SELECT id, email, display_name, created_at FROM users ORDER BY created_at DESC"
+        ).fetchall()
+        mood_rows = conn.execute("SELECT mood FROM moods").fetchall()
+        tables = {
+            tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+            for tbl in ("users", "messages", "moods", "journal", "memories", "models")
+        }
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "version": "2.3.0",
+        "database": db_backend_name(),
+        "tables": tables,
+        "mood_distribution": dict(Counter(r[0] for r in mood_rows)),
+        "models": get_all_models(),
+        "users": [
+            {"id": u[0], "email": u[1], "display_name": u[2], "created_at": u[3]}
+            for u in users
+        ],
+    }
