@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import secrets
@@ -19,7 +20,7 @@ from db import IS_REMOTE_DB, db_backend_name, get_db, init_db
 from safety import run_safety_gate
 
 logger = logging.getLogger("companion")
-app = FastAPI(title="AI Companion API", version="2.2.0")
+app = FastAPI(title="AI Companion API", version="2.4.0")
 
 # --- Live Activity Log Ring Buffer (metadata only — never logs user PII or message text) ---
 SERVER_START_TIME = time.time()
@@ -119,6 +120,10 @@ HF_ROUTER_URL = os.getenv(
 ).strip()
 APP_SHARED_SECRET = os.getenv("APP_SHARED_SECRET", "")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+USER_STORAGE_LIMIT_BYTES = int(
+    os.getenv("USER_STORAGE_LIMIT_BYTES", str(10 * 1024 * 1024))
+)
+MAX_USER_MEMORIES = int(os.getenv("MAX_USER_MEMORIES", "100"))
 
 DEFAULT_SEED_MODELS = [
     {
@@ -286,6 +291,15 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class UpdateAccountRequest(BaseModel):
+    display_name: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
 class ChatRequest(BaseModel):
     user_id: str = ""
     message: str
@@ -333,6 +347,18 @@ class MemoryCreateRequest(BaseModel):
     fact: str
 
 
+class UserProfileRequest(BaseModel):
+    user_id: str = ""
+    preferred_name: str = ""
+    pronouns: str = ""
+    focus_areas: List[str] = []
+    support_style: Literal["warm", "direct", "coach"] = "warm"
+    triggers_to_avoid: str = ""
+    coping_preferences: str = ""
+    about_me: str = ""
+    onboarding_completed: bool = True
+
+
 # --- Helpers ---
 def encrypt(text: str) -> str:
     return fernet.encrypt(text.encode()).decode()
@@ -340,6 +366,15 @@ def encrypt(text: str) -> str:
 
 def decrypt(token: str) -> str:
     return fernet.decrypt(token.encode()).decode()
+
+
+def decrypt_optional(token: str) -> str:
+    if not token:
+        return ""
+    try:
+        return decrypt(token)
+    except Exception:
+        return ""
 
 
 def get_recent_context(user_id: str, limit: int = 10) -> list:
@@ -382,14 +417,283 @@ def get_user_memories(user_id: str) -> list:
     ]
 
 
+def _query_user_storage_usage(conn, user_id: str) -> dict:
+    msg_row = conn.execute(
+        """
+        SELECT COUNT(*),
+               COALESCE(SUM(LENGTH(user_id) + LENGTH(role) + LENGTH(content) + LENGTH(timestamp)), 0)
+        FROM messages WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    mem_row = conn.execute(
+        """
+        SELECT COUNT(*),
+               COALESCE(SUM(LENGTH(user_id) + LENGTH(category) + LENGTH(fact) + LENGTH(created_at)), 0)
+        FROM memories WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    jrnl_row = conn.execute(
+        """
+        SELECT COUNT(*),
+               COALESCE(SUM(LENGTH(user_id) + LENGTH(client_id) + LENGTH(body) + LENGTH(created_at) + LENGTH(updated_at)), 0)
+        FROM journal WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    mood_row = conn.execute(
+        """
+        SELECT COUNT(*),
+               COALESCE(SUM(LENGTH(user_id) + LENGTH(client_id) + LENGTH(mood) + COALESCE(LENGTH(note), 0) + LENGTH(timestamp)), 0)
+        FROM moods WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    prof_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(
+            LENGTH(user_id) + LENGTH(preferred_name) + LENGTH(pronouns) +
+            LENGTH(focus_areas) + LENGTH(support_style) + LENGTH(triggers_to_avoid) +
+            LENGTH(coping_preferences) + LENGTH(about_me) + LENGTH(updated_at)
+        ), 0)
+        FROM user_profiles WHERE user_id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+
+    msg_count, msg_bytes = int(msg_row[0] or 0), int(msg_row[1] or 0)
+    mem_count, mem_bytes = int(mem_row[0] or 0), int(mem_row[1] or 0)
+    jrnl_count, jrnl_bytes = int(jrnl_row[0] or 0), int(jrnl_row[1] or 0)
+    mood_count, mood_bytes = int(mood_row[0] or 0), int(mood_row[1] or 0)
+    prof_bytes = int(prof_row[0] or 0)
+
+    used_bytes = msg_bytes + mem_bytes + jrnl_bytes + mood_bytes + prof_bytes
+    limit_bytes = max(1, USER_STORAGE_LIMIT_BYTES)
+    pct = round(min(100.0, (used_bytes / limit_bytes) * 100.0), 1)
+    return {
+        "user_id": user_id,
+        "used_bytes": used_bytes,
+        "limit_bytes": limit_bytes,
+        "percent_used": pct,
+        "warning": used_bytes >= int(limit_bytes * 0.8),
+        "limit_reached": used_bytes >= limit_bytes,
+        "breakdown": {
+            "messages": msg_bytes,
+            "memories": mem_bytes,
+            "journal": jrnl_bytes,
+            "moods": mood_bytes,
+            "profile": prof_bytes,
+        },
+        "counts": {
+            "messages": msg_count,
+            "memories": mem_count,
+            "journal": jrnl_count,
+            "moods": mood_count,
+        },
+    }
+
+
+def get_user_storage_usage(user_id: str) -> dict:
+    with get_db() as conn:
+        return _query_user_storage_usage(conn, user_id)
+
+
+def _prune_user_memories_if_needed(conn, user_id: str) -> int:
+    rows = conn.execute(
+        "SELECT id, fact FROM memories WHERE user_id = ? ORDER BY id ASC",
+        (user_id,),
+    ).fetchall()
+    excess = len(rows) - MAX_USER_MEMORIES
+    if excess <= 0:
+        return 0
+    # Prefer pruning oldest auto-generated past-chat memories first
+    auto_ids = []
+    other_ids = []
+    for row_id, enc_fact in rows:
+        plain = decrypt(enc_fact)
+        if plain.startswith("Past chat ("):
+            auto_ids.append(row_id)
+        else:
+            other_ids.append(row_id)
+    to_delete = (auto_ids + other_ids)[:excess]
+    for row_id in to_delete:
+        conn.execute("DELETE FROM memories WHERE id = ? AND user_id = ?", (row_id, user_id))
+    return len(to_delete)
+
+
+def enforce_storage_quota(
+    conn,
+    user_id: str,
+    incoming_bytes: int,
+    *,
+    auto_prune_messages: bool = False,
+    subtract_bytes: int = 0,
+) -> None:
+    usage = _query_user_storage_usage(conn, user_id)
+    projected = max(0, usage["used_bytes"] - subtract_bytes) + max(0, incoming_bytes)
+    if projected <= USER_STORAGE_LIMIT_BYTES:
+        return
+
+    if auto_prune_messages:
+        # FIFO trim oldest messages until we have room
+        excess = projected - USER_STORAGE_LIMIT_BYTES
+        old_rows = conn.execute(
+            """
+            SELECT id, LENGTH(user_id) + LENGTH(role) + LENGTH(content) + LENGTH(timestamp)
+            FROM messages WHERE user_id = ? ORDER BY id ASC LIMIT 250
+            """,
+            (user_id,),
+        ).fetchall()
+        freed = 0
+        delete_ids = []
+        for row_id, row_bytes in old_rows:
+            delete_ids.append(row_id)
+            freed += int(row_bytes or 0)
+            if freed >= excess:
+                break
+        for row_id in delete_ids:
+            conn.execute("DELETE FROM messages WHERE id = ? AND user_id = ?", (row_id, user_id))
+        if projected - freed <= USER_STORAGE_LIMIT_BYTES:
+            return
+
+    limit_mb = round(USER_STORAGE_LIMIT_BYTES / (1024 * 1024), 1)
+    raise HTTPException(
+        status_code=413,
+        detail=(
+            f"Storage limit reached ({limit_mb:g} MB). "
+            "Clear old chat history, memories, or journal entries in Settings to free space."
+        ),
+    )
+
+
+def get_user_profile(user_id: str) -> Optional[dict]:
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT preferred_name, pronouns, focus_areas, support_style,
+                   triggers_to_avoid, coping_preferences, about_me,
+                   onboarding_completed, updated_at
+            FROM user_profiles WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return None
+    raw_focus = decrypt_optional(row[2]) if row[2] and not row[2].startswith("[") else (row[2] or "[]")
+    try:
+        focus_areas = json.loads(raw_focus)
+        if not isinstance(focus_areas, list):
+            focus_areas = []
+    except Exception:
+        focus_areas = []
+    style = row[3] if row[3] in PERSONA_INSTRUCTIONS else "warm"
+    return {
+        "preferred_name": decrypt_optional(row[0]),
+        "pronouns": decrypt_optional(row[1]),
+        "focus_areas": [str(x) for x in focus_areas if str(x).strip()],
+        "support_style": style,
+        "triggers_to_avoid": decrypt_optional(row[4]),
+        "coping_preferences": decrypt_optional(row[5]),
+        "about_me": decrypt_optional(row[6]),
+        "onboarding_completed": bool(row[7]),
+        "updated_at": row[8],
+    }
+
+
+def upsert_user_profile(user_id: str, req: UserProfileRequest) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    clean_focus = [str(x).strip() for x in req.focus_areas if str(x).strip()][:12]
+    style = req.support_style if req.support_style in PERSONA_INSTRUCTIONS else "warm"
+    preferred_name = req.preferred_name.strip()[:80]
+    pronouns = req.pronouns.strip()[:40]
+    triggers = req.triggers_to_avoid.strip()[:500]
+    coping = req.coping_preferences.strip()[:500]
+    about_me = req.about_me.strip()[:800]
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_profiles (
+                user_id, preferred_name, pronouns, focus_areas, support_style,
+                triggers_to_avoid, coping_preferences, about_me,
+                onboarding_completed, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                preferred_name = excluded.preferred_name,
+                pronouns = excluded.pronouns,
+                focus_areas = excluded.focus_areas,
+                support_style = excluded.support_style,
+                triggers_to_avoid = excluded.triggers_to_avoid,
+                coping_preferences = excluded.coping_preferences,
+                about_me = excluded.about_me,
+                onboarding_completed = excluded.onboarding_completed,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                encrypt(preferred_name) if preferred_name else "",
+                encrypt(pronouns) if pronouns else "",
+                encrypt(json.dumps(clean_focus)),
+                style,
+                encrypt(triggers) if triggers else "",
+                encrypt(coping) if coping else "",
+                encrypt(about_me) if about_me else "",
+                1 if req.onboarding_completed else 0,
+                now,
+            ),
+        )
+    return {
+        "preferred_name": preferred_name,
+        "pronouns": pronouns,
+        "focus_areas": clean_focus,
+        "support_style": style,
+        "triggers_to_avoid": triggers,
+        "coping_preferences": coping,
+        "about_me": about_me,
+        "onboarding_completed": bool(req.onboarding_completed),
+        "updated_at": now,
+    }
+
+
 def build_system_prompt(user_id: str, persona: str = "warm") -> str:
-    tone = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["warm"])
-    base = f"{SYSTEM_PROMPT} {tone}"
+    profile = get_user_profile(user_id)
+    effective_persona = persona
+    if persona not in PERSONA_INSTRUCTIONS and profile:
+        effective_persona = profile.get("support_style", "warm")
+    tone = PERSONA_INSTRUCTIONS.get(effective_persona, PERSONA_INSTRUCTIONS["warm"])
+    sections = [f"{SYSTEM_PROMPT} {tone}"]
+
+    if profile:
+        profile_lines = []
+        if profile["preferred_name"]:
+            pronoun_note = f" ({profile['pronouns']})" if profile["pronouns"] else ""
+            profile_lines.append(f"- Address them as: {profile['preferred_name']}{pronoun_note}")
+        elif profile["pronouns"]:
+            profile_lines.append(f"- User pronouns: {profile['pronouns']}")
+        if profile["about_me"]:
+            profile_lines.append(f"- Background: {profile['about_me']}")
+        if profile["focus_areas"]:
+            profile_lines.append(f"- Focus areas: {', '.join(profile['focus_areas'])}")
+        if profile["coping_preferences"]:
+            profile_lines.append(f"- What helps them calm down: {profile['coping_preferences']}")
+        if profile["triggers_to_avoid"]:
+            profile_lines.append(
+                f"- Topics or approaches to avoid / handle gently: {profile['triggers_to_avoid']}"
+            )
+        if profile_lines:
+            sections.append(
+                "User profile & setup context (adapt how you talk to them accordingly):\n"
+                + "\n".join(profile_lines)
+            )
+
     memories = get_user_memories(user_id)
-    if not memories:
-        return base
-    facts = "\n".join(f"- [{m['category']}] {m['fact']}" for m in memories[:12])
-    return f"{base}\n\nThings the user asked you to remember:\n{facts}"
+    if memories:
+        facts = "\n".join(f"- [{m['category']}] {m['fact']}" for m in memories[:12])
+        sections.append(f"Things the user asked you to remember:\n{facts}")
+
+    return "\n\n".join(sections)
 
 
 def compute_streak_days(timestamps: list[str]) -> int:
@@ -485,10 +789,10 @@ def health_check():
         "status": "ok",
         "model": HF_CHAT_MODEL if provider == "huggingface" else MODEL_NAME,
         "llm_provider": provider,
-        "version": "2.3.0",
+        "version": "2.4.0",
         "database": db_backend_name(),
         "model_proxy_ready": bool(HF_TOKEN),
-        "features": ["auth", "model_proxy", "sync", "moods", "memories", "insights", "chat", "journal"],
+        "features": ["auth", "profile", "model_proxy", "sync", "moods", "memories", "insights", "chat", "journal"],
     }
 
 
@@ -558,6 +862,69 @@ def get_me(authed: dict = Depends(require_user)):
             "created_at": row[3],
         }
     }
+
+
+@app.patch("/auth/me", dependencies=[Depends(verify_app_secret)])
+def update_me(req: UpdateAccountRequest, authed: dict = Depends(require_user)):
+    display_name = req.display_name.strip()
+    if not display_name or len(display_name) > 80:
+        raise HTTPException(
+            status_code=400, detail="Display name must be between 1 and 80 characters"
+        )
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET display_name = ? WHERE id = ?",
+            (display_name, authed["sub"]),
+        )
+        row = conn.execute(
+            "SELECT id, email, display_name, created_at FROM users WHERE id = ?",
+            (authed["sub"],),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {
+        "user": {
+            "id": row[0],
+            "email": row[1],
+            "display_name": row[2],
+            "created_at": row[3],
+        }
+    }
+
+
+@app.post("/auth/change-password", dependencies=[Depends(verify_app_secret)])
+def change_password(req: ChangePasswordRequest, authed: dict = Depends(require_user)):
+    if len(req.new_password) < 6:
+        raise HTTPException(
+            status_code=400, detail="New password must be at least 6 characters"
+        )
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE id = ?",
+            (authed["sub"],),
+        ).fetchone()
+        if not row or not verify_password(req.current_password, row[0]):
+            raise HTTPException(status_code=401, detail="Current password is incorrect")
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(req.new_password), authed["sub"]),
+        )
+    return {"status": "password_updated"}
+
+
+@app.delete("/auth/me", dependencies=[Depends(verify_app_secret)])
+def delete_me(authed: dict = Depends(require_user)):
+    uid = authed["sub"]
+    with get_db() as conn:
+        conn.execute("DELETE FROM messages WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM moods WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM journal WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM memories WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (uid,))
+        cur = conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"deleted": uid}
 
 
 # --- Server-Side Model Proxy (No HF Token Needed on Client) ---
@@ -655,12 +1022,19 @@ async def chat(req: ChatRequest, authed: Optional[dict] = Depends(get_optional_u
     reply = await generate_llm_reply(payload_messages, timeout=60.0)
 
     now = datetime.now(timezone.utc).isoformat()
+    enc_user = encrypt(req.message)
+    enc_reply = encrypt(reply)
+    incoming_bytes = (
+        len(uid) + len("user") + len(enc_user) + len(now)
+        + len(uid) + len("assistant") + len(enc_reply) + len(now)
+    )
     with get_db() as conn:
+        enforce_storage_quota(conn, uid, incoming_bytes, auto_prune_messages=True)
         conn.executemany(
             "INSERT INTO messages (user_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
             [
-                (uid, "user", encrypt(req.message), now),
-                (uid, "assistant", encrypt(reply), now),
+                (uid, "user", enc_user, now),
+                (uid, "assistant", enc_reply, now),
             ],
         )
 
@@ -670,10 +1044,13 @@ async def chat(req: ChatRequest, authed: Optional[dict] = Depends(get_optional_u
 @app.post("/sync", dependencies=[Depends(verify_app_secret)])
 def sync_mobile_messages(req: SyncRequest, authed: Optional[dict] = Depends(get_optional_user)):
     uid = resolve_user_id(req.user_id, authed)
+    rows = [(uid, m.role, encrypt(m.content), m.timestamp) for m in req.messages]
+    incoming_bytes = sum(len(r[0]) + len(r[1]) + len(r[2]) + len(r[3]) for r in rows)
     with get_db() as conn:
+        enforce_storage_quota(conn, uid, incoming_bytes, auto_prune_messages=True)
         conn.executemany(
             "INSERT INTO messages (user_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
-            [(uid, m.role, encrypt(m.content), m.timestamp) for m in req.messages],
+            rows,
         )
     return {"synced": len(req.messages)}
 
@@ -696,7 +1073,22 @@ def delete_history(user_id: str, authed: Optional[dict] = Depends(get_optional_u
 @app.post("/moods", dependencies=[Depends(verify_app_secret)])
 def sync_moods(req: MoodSyncRequest, authed: Optional[dict] = Depends(get_optional_user)):
     uid = resolve_user_id(req.user_id, authed)
+    rows = [
+        (
+            uid,
+            m.id,
+            m.mood,
+            encrypt(m.note) if m.note else None,
+            m.timestamp,
+        )
+        for m in req.moods
+    ]
+    incoming_bytes = sum(
+        len(r[0]) + len(r[1]) + len(r[2]) + (len(r[3]) if r[3] else 0) + len(r[4])
+        for r in rows
+    )
     with get_db() as conn:
+        enforce_storage_quota(conn, uid, incoming_bytes)
         conn.executemany(
             """
             INSERT INTO moods (user_id, client_id, mood, note, timestamp)
@@ -705,16 +1097,7 @@ def sync_moods(req: MoodSyncRequest, authed: Optional[dict] = Depends(get_option
                 mood = excluded.mood,
                 note = COALESCE(excluded.note, moods.note)
             """,
-            [
-                (
-                    uid,
-                    m.id,
-                    m.mood,
-                    encrypt(m.note) if m.note else None,
-                    m.timestamp,
-                )
-                for m in req.moods
-            ],
+            rows,
         )
     return {"synced": len(req.moods)}
 
@@ -762,11 +1145,15 @@ def add_memory(req: MemoryCreateRequest, authed: Optional[dict] = Depends(get_op
     if not fact:
         raise HTTPException(status_code=400, detail="Memory fact cannot be empty")
     now = datetime.now(timezone.utc).isoformat()
+    enc_fact = encrypt(fact)
+    incoming_bytes = len(uid) + len(req.category) + len(enc_fact) + len(now)
     with get_db() as conn:
+        enforce_storage_quota(conn, uid, incoming_bytes, auto_prune_messages=True)
         memory_id = conn.insert_returning_id(
             "INSERT INTO memories (user_id, category, fact, created_at) VALUES (?, ?, ?, ?)",
-            (uid, req.category, encrypt(fact), now),
+            (uid, req.category, enc_fact, now),
         )
+        _prune_user_memories_if_needed(conn, uid)
     return {
         "memory": {
             "id": memory_id,
@@ -788,6 +1175,33 @@ def remove_memory(user_id: str, memory_id: int, authed: Optional[dict] = Depends
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="Memory not found")
     return {"deleted": memory_id}
+
+
+@app.delete("/memories/{user_id}", dependencies=[Depends(verify_app_secret)])
+def clear_all_memories(user_id: str, authed: Optional[dict] = Depends(get_optional_user)):
+    uid = resolve_user_id(user_id, authed)
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM memories WHERE user_id = ?", (uid,))
+    return {"deleted": cur.rowcount}
+
+
+# --- User Setup & Personalization Profile (Memory Context) ---
+@app.get("/profile/{user_id}", dependencies=[Depends(verify_app_secret)])
+def get_profile(user_id: str, authed: Optional[dict] = Depends(get_optional_user)):
+    uid = resolve_user_id(user_id, authed)
+    return {"profile": get_user_profile(uid)}
+
+
+@app.post("/profile", dependencies=[Depends(verify_app_secret)])
+def save_profile(req: UserProfileRequest, authed: Optional[dict] = Depends(get_optional_user)):
+    uid = resolve_user_id(req.user_id, authed)
+    profile = upsert_user_profile(uid, req)
+    record_log(
+        "info",
+        "profile",
+        f"Saved personalization profile for {uid[:8]} (onboarded={profile['onboarding_completed']})",
+    )
+    return {"profile": profile}
 
 
 # --- AI Insights & Summary ---
@@ -847,7 +1261,26 @@ async def get_insights(user_id: str, authed: Optional[dict] = Depends(get_option
 @app.post("/journal", dependencies=[Depends(verify_app_secret)])
 def sync_journal(req: JournalSyncRequest, authed: Optional[dict] = Depends(get_optional_user)):
     uid = resolve_user_id(req.user_id, authed)
+    rows = [(uid, e.id, encrypt(e.body), e.createdAt, e.updatedAt) for e in req.entries]
+    incoming_bytes = sum(
+        len(r[0]) + len(r[1]) + len(r[2]) + len(r[3]) + len(r[4]) for r in rows
+    )
     with get_db() as conn:
+        # Subtract bytes of any entries being updated in-place so edits aren't double-counted
+        existing_bytes = 0
+        for e in req.entries:
+            row = conn.execute(
+                """
+                SELECT LENGTH(user_id) + LENGTH(client_id) + LENGTH(body) + LENGTH(created_at) + LENGTH(updated_at)
+                FROM journal WHERE user_id = ? AND client_id = ?
+                """,
+                (uid, e.id),
+            ).fetchone()
+            if row and row[0]:
+                existing_bytes += int(row[0])
+        enforce_storage_quota(
+            conn, uid, incoming_bytes, subtract_bytes=existing_bytes
+        )
         conn.executemany(
             """
             INSERT INTO journal (user_id, client_id, body, created_at, updated_at)
@@ -857,12 +1290,16 @@ def sync_journal(req: JournalSyncRequest, authed: Optional[dict] = Depends(get_o
                 updated_at = excluded.updated_at
             WHERE excluded.updated_at > journal.updated_at
             """,
-            [
-                (uid, e.id, encrypt(e.body), e.createdAt, e.updatedAt)
-                for e in req.entries
-            ],
+            rows,
         )
     return {"synced": len(req.entries)}
+
+
+# --- User Storage Quota ---
+@app.get("/storage/{user_id}", dependencies=[Depends(verify_app_secret)])
+def get_user_storage(user_id: str, authed: Optional[dict] = Depends(get_optional_user)):
+    uid = resolve_user_id(user_id, authed)
+    return get_user_storage_usage(uid)
 
 
 @app.get("/journal/{user_id}", dependencies=[Depends(verify_app_secret)])
@@ -913,6 +1350,9 @@ def admin_overview():
         moods_count = conn.execute("SELECT COUNT(*) FROM moods").fetchone()[0]
         journal_count = conn.execute("SELECT COUNT(*) FROM journal").fetchone()[0]
         memories_count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        profiles_count = conn.execute(
+            "SELECT COUNT(*) FROM user_profiles WHERE onboarding_completed = 1"
+        ).fetchone()[0]
     models = get_all_models()
     active = next((m for m in models if m["is_active"]), None)
     return {
@@ -925,6 +1365,7 @@ def admin_overview():
             "moods": moods_count,
             "journal": journal_count,
             "memories": memories_count,
+            "profiles": profiles_count,
         },
         "active_model": active,
     }
@@ -939,20 +1380,25 @@ def admin_list_users():
         result = []
         for u in users:
             uid = u[0]
-            msg_c = conn.execute("SELECT COUNT(*) FROM messages WHERE user_id = ?", (uid,)).fetchone()[0]
-            mood_c = conn.execute("SELECT COUNT(*) FROM moods WHERE user_id = ?", (uid,)).fetchone()[0]
-            jrnl_c = conn.execute("SELECT COUNT(*) FROM journal WHERE user_id = ?", (uid,)).fetchone()[0]
-            mem_c = conn.execute("SELECT COUNT(*) FROM memories WHERE user_id = ?", (uid,)).fetchone()[0]
+            storage = _query_user_storage_usage(conn, uid)
+            prof = get_user_profile(uid)
             result.append(
                 {
                     "id": uid,
                     "email": u[1],
                     "display_name": u[2],
                     "created_at": u[3],
-                    "messages": msg_c,
-                    "moods": mood_c,
-                    "journal": jrnl_c,
-                    "memories": mem_c,
+                    "messages": storage["counts"]["messages"],
+                    "moods": storage["counts"]["moods"],
+                    "journal": storage["counts"]["journal"],
+                    "memories": storage["counts"]["memories"],
+                    "storage_bytes": storage["used_bytes"],
+                    "storage_limit_bytes": storage["limit_bytes"],
+                    "storage_percent": storage["percent_used"],
+                    "onboarding_completed": bool(prof and prof["onboarding_completed"]),
+                    "support_style": prof["support_style"] if prof else "warm",
+                    "preferred_name": prof["preferred_name"] if prof else "",
+                    "focus_areas": prof["focus_areas"] if prof else [],
                 }
             )
     return {"users": result}
@@ -965,6 +1411,7 @@ def admin_delete_user(user_id: str):
         conn.execute("DELETE FROM moods WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM journal WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (user_id,))
         cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="User not found")
@@ -1110,7 +1557,23 @@ def admin_wipe_user_data(user_id: str):
         conn.execute("DELETE FROM moods WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM journal WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (user_id,))
     return {"wiped_data_for": user_id}
+
+
+@app.post("/admin/users/{user_id}/reset-onboarding", dependencies=[Depends(verify_admin_key)])
+def admin_reset_onboarding(user_id: str):
+    with get_db() as conn:
+        user = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "UPDATE user_profiles SET onboarding_completed = 0, updated_at = ? WHERE user_id = ?",
+            (now, user_id),
+        )
+    record_log("info", "admin", f"Reset onboarding for {user_id[:8]}")
+    return {"reset_onboarding_for": user_id}
 
 
 @app.post("/admin/test-llm", dependencies=[Depends(verify_admin_key)])
@@ -1337,9 +1800,11 @@ def admin_user_summary(user_id: str):
             "SELECT updated_at FROM journal WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1",
             (user_id,),
         ).fetchone()
+        storage = _query_user_storage_usage(conn, user_id)
 
     mood_breakdown = dict(Counter(r[0] for r in mood_rows))
     memory_categories = dict(Counter(r[0] for r in mem_rows))
+    prof = get_user_profile(user_id)
     return {
         "user": {
             "id": user[0],
@@ -1352,6 +1817,20 @@ def admin_user_summary(user_id: str):
         "last_journal_at": jrnl_last[0] if jrnl_last else None,
         "mood_breakdown": mood_breakdown,
         "memory_categories": memory_categories,
+        "storage": storage,
+        "profile": {
+            "preferred_name": prof["preferred_name"],
+            "pronouns": prof["pronouns"],
+            "focus_areas": prof["focus_areas"],
+            "support_style": prof["support_style"],
+            "onboarding_completed": prof["onboarding_completed"],
+            "has_triggers": bool(prof["triggers_to_avoid"]),
+            "has_coping": bool(prof["coping_preferences"]),
+            "has_about_me": bool(prof["about_me"]),
+            "updated_at": prof["updated_at"],
+        }
+        if prof
+        else None,
     }
 
 
@@ -1377,7 +1856,7 @@ def admin_config():
         endpoint = OLLAMA_URL.split("/api/")[0]
 
     return {
-        "version": "2.3.0",
+        "version": "2.4.0",
         "uptime_seconds": int(time.time() - SERVER_START_TIME),
         "database": db_backend_name(),
         "is_remote_db": IS_REMOTE_DB,
@@ -1386,6 +1865,8 @@ def admin_config():
         "llm_endpoint_host": endpoint,
         "allowed_origins": ALLOWED_ORIGINS,
         "personas": list(PERSONA_INSTRUCTIONS.keys()),
+        "user_storage_limit_mb": round(USER_STORAGE_LIMIT_BYTES / (1024 * 1024), 1),
+        "max_user_memories": MAX_USER_MEMORIES,
         "flags": {
             "hf_token": bool(HF_TOKEN),
             "encryption_key_env": bool(os.getenv("ENCRYPTION_KEY", "").strip()),
@@ -1403,7 +1884,7 @@ def admin_db_stats():
     with get_db() as conn:
         conn.execute("SELECT 1").fetchone()
         tables = {}
-        for tbl in ("users", "messages", "moods", "journal", "memories", "models"):
+        for tbl in ("users", "messages", "moods", "journal", "memories", "user_profiles", "models"):
             tables[tbl] = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
     latency_ms = int((time.perf_counter() - t0) * 1000)
     return {
@@ -1424,11 +1905,11 @@ def admin_export_snapshot():
         mood_rows = conn.execute("SELECT mood FROM moods").fetchall()
         tables = {
             tbl: conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-            for tbl in ("users", "messages", "moods", "journal", "memories", "models")
+            for tbl in ("users", "messages", "moods", "journal", "memories", "user_profiles", "models")
         }
     return {
         "exported_at": datetime.now(timezone.utc).isoformat(),
-        "version": "2.3.0",
+        "version": "2.4.0",
         "database": db_backend_name(),
         "tables": tables,
         "mood_distribution": dict(Counter(r[0] for r in mood_rows)),

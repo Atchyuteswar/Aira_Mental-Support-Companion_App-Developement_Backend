@@ -306,6 +306,20 @@ def init_db():
                 updated_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                user_id TEXT PRIMARY KEY,
+                preferred_name TEXT NOT NULL DEFAULT '',
+                pronouns TEXT NOT NULL DEFAULT '',
+                focus_areas TEXT NOT NULL DEFAULT '[]',
+                support_style TEXT NOT NULL DEFAULT 'warm',
+                triggers_to_avoid TEXT NOT NULL DEFAULT '',
+                coping_preferences TEXT NOT NULL DEFAULT '',
+                about_me TEXT NOT NULL DEFAULT '',
+                onboarding_completed INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+        """)
 
 
 def db_backend_name() -> str:

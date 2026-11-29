@@ -152,6 +152,34 @@ def test_encrypted_moods_journal_memories_and_insights(client):
     assert ins["top_mood"] == "calm"
     assert ins["total_moods"] == 1
 
+    # User onboarding profile & system prompt injection
+    prof_res = client.post(
+        "/profile",
+        headers=auth,
+        json={
+            "preferred_name": "Alex",
+            "pronouns": "they/them",
+            "focus_areas": ["Anxiety & stress", "Sleep & rest"],
+            "support_style": "direct",
+            "triggers_to_avoid": "No toxic positivity",
+            "coping_preferences": "Night walks and journaling",
+            "about_me": "Grad student finishing thesis",
+            "onboarding_completed": True,
+        },
+    )
+    assert prof_res.status_code == 200
+    fetched_prof = client.get(f"/profile/{uid}", headers=auth).json()["profile"]
+    assert fetched_prof["preferred_name"] == "Alex"
+    assert fetched_prof["onboarding_completed"] is True
+    assert "Anxiety & stress" in fetched_prof["focus_areas"]
+
+    import main as backend_main
+
+    sys_prompt = backend_main.build_system_prompt(uid, "direct")
+    assert "Alex" in sys_prompt
+    assert "No toxic positivity" in sys_prompt
+    assert "Grad student finishing thesis" in sys_prompt
+
 
 def test_admin_api_and_ota_model_activation(client):
     # Unauthenticated admin call rejected
@@ -214,6 +242,12 @@ def test_admin_api_and_ota_model_activation(client):
     assert logs_resp.json()["total_buffered"] >= 1
     assert client.delete("/admin/logs", headers=adm).status_code == 200
 
+    # New v2.4.0 config/db-stats/export/safety
+    assert client.get("/admin/config", headers=adm).json()["version"] == "2.4.0"
+    db_stats = client.get("/admin/db-stats", headers=adm).json()
+    assert "user_profiles" in db_stats["tables"]
+    assert client.post("/admin/test-safety", headers=adm, json={"text": "kill myself"}).json()["triggered"] is True
+
 
 def test_turso_hrana_codec_and_pipeline():
     import db
@@ -253,3 +287,77 @@ def test_turso_hrana_codec_and_pipeline():
     assert cur.fetchone() == ("ok",)
     assert cur.lastrowid == 5
     conn.close()
+
+
+def test_user_storage_quota(tmp_path, monkeypatch):
+    monkeypatch.setenv("TURSO_DATABASE_URL", "")
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "quota.db"))
+    monkeypatch.setenv("ADMIN_API_KEY", "test-admin-secret")
+    monkeypatch.setenv("USER_STORAGE_LIMIT_BYTES", "1500")
+    monkeypatch.setenv("MAX_USER_MEMORIES", "3")
+    import db
+    import main
+
+    importlib.reload(db)
+    importlib.reload(main)
+    db.init_db()
+    client = TestClient(main.app)
+
+    reg = client.post(
+        "/auth/register",
+        json={"email": "quota@aira.app", "password": "password123", "display_name": "Quota"},
+    ).json()
+    uid = reg["user"]["id"]
+    headers = {"Authorization": f"Bearer {reg['token']}"}
+
+    # Initial storage usage is 0 with configured 1500-byte limit
+    st = client.get(f"/storage/{uid}", headers=headers)
+    assert st.status_code == 200
+    assert st.json()["used_bytes"] == 0
+    assert st.json()["limit_bytes"] == 1500
+
+    # Syncing messages increases storage usage
+    assert (
+        client.post(
+            "/sync",
+            headers=headers,
+            json={
+                "user_id": uid,
+                "messages": [
+                    {"role": "user", "content": "Hello Aira!", "timestamp": "2026-01-01T10:00:00Z"},
+                    {"role": "assistant", "content": "Hi there!", "timestamp": "2026-01-01T10:00:01Z"},
+                ],
+            },
+        ).status_code
+        == 200
+    )
+    st_after = client.get(f"/storage/{uid}", headers=headers).json()
+    assert st_after["used_bytes"] > 0
+    assert st_after["breakdown"]["messages"] > 0
+
+    # Writing a huge journal entry exceeding the 1500-byte quota returns 413
+    too_big = client.post(
+        "/journal",
+        headers=headers,
+        json={
+            "user_id": uid,
+            "entries": [
+                {
+                    "id": "j-big",
+                    "body": "x" * 2000,
+                    "createdAt": "2026-01-01T10:00:00Z",
+                    "updatedAt": "2026-01-01T10:00:00Z",
+                }
+            ],
+        },
+    )
+    assert too_big.status_code == 413
+
+    # Admin users & summary expose storage bytes
+    admin_headers = {"X-Admin-Key": "test-admin-secret"}
+    users = client.get("/admin/users", headers=admin_headers).json()["users"]
+    assert users[0]["storage_bytes"] == st_after["used_bytes"]
+    assert users[0]["storage_limit_bytes"] == 1500
+    summary = client.get(f"/admin/users/{uid}/summary", headers=admin_headers).json()
+    assert summary["storage"]["used_bytes"] == st_after["used_bytes"]
