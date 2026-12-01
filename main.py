@@ -109,15 +109,32 @@ app.add_middleware(
 
 # --- Config ---
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
-MODEL_NAME = os.getenv("MODEL_NAME", "companion")
+DEFAULT_SPACE_V4_URL = "https://atchyuteswar-aira-mental-support-companion.hf.space/v4/chat/completions"
+_raw_model_name = os.getenv("MODEL_NAME", "companion-v4").strip()
+MODEL_NAME = "companion-v4" if _raw_model_name in ("", "companion") else _raw_model_name
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
-LLM_API_URL = os.getenv("LLM_API_URL", "").strip()
+_raw_llm_url = os.getenv("LLM_API_URL", "").strip()
+# Auto-upgrade legacy v1 HF Space URL to the latest v4 endpoint
+LLM_API_URL = (
+    DEFAULT_SPACE_V4_URL
+    if "atchyuteswar-aira-mental-support-companion.hf.space/v1/" in _raw_llm_url
+    else _raw_llm_url
+)
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "Atchyuteswar/ai-companion-qwen2.5-3b").strip()
-HF_ROUTER_URL = os.getenv(
-    "HF_ROUTER_URL", "https://router.huggingface.co/v1/chat/completions"
-).strip()
+SPACE_API_KEY = os.getenv("SPACE_API_KEY", "").strip()
+_raw_hf_chat_model = os.getenv("HF_CHAT_MODEL", "companion-v4").strip()
+HF_CHAT_MODEL = (
+    "companion-v4"
+    if _raw_hf_chat_model in ("", "companion", "Atchyuteswar/ai-companion-qwen2.5-3b")
+    else _raw_hf_chat_model
+)
+_raw_hf_router_url = os.getenv("HF_ROUTER_URL", DEFAULT_SPACE_V4_URL).strip()
+HF_ROUTER_URL = (
+    DEFAULT_SPACE_V4_URL
+    if not _raw_hf_router_url or "atchyuteswar-aira-mental-support-companion.hf.space/v1/" in _raw_hf_router_url
+    else _raw_hf_router_url
+)
 APP_SHARED_SECRET = os.getenv("APP_SHARED_SECRET", "")
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 USER_STORAGE_LIMIT_BYTES = int(
@@ -831,22 +848,32 @@ def compute_streak_days(timestamps: list[str]) -> int:
 def active_llm_provider() -> str:
     if LLM_PROVIDER in ("huggingface", "openai", "ollama"):
         return LLM_PROVIDER
-    if LLM_API_URL:
+    if LLM_API_URL or SPACE_API_KEY or LLM_API_KEY:
         return "openai"
     if HF_TOKEN:
         return "huggingface"
     return "ollama"
 
 
+def active_cloud_model_name(provider: str) -> str:
+    if provider == "huggingface":
+        return HF_CHAT_MODEL
+    if provider == "openai":
+        raw_llm_model = os.getenv("LLM_MODEL", "").strip()
+        return MODEL_NAME if raw_llm_model in ("", "companion") else raw_llm_model
+    return MODEL_NAME
+
+
 async def generate_llm_reply(
-    payload_messages: list[dict], timeout: float = 60.0
+    payload_messages: list[dict],
+    timeout: float = 60.0,
 ) -> str:
     provider = active_llm_provider()
 
     if provider in ("huggingface", "openai"):
         url = LLM_API_URL or HF_ROUTER_URL
-        api_key = LLM_API_KEY or HF_TOKEN
-        model = HF_CHAT_MODEL if provider == "huggingface" else (os.getenv("LLM_MODEL") or HF_CHAT_MODEL)
+        model = active_cloud_model_name(provider)
+        api_key = SPACE_API_KEY or LLM_API_KEY or HF_TOKEN
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -858,7 +885,7 @@ async def generate_llm_reply(
                     json={
                         "model": model,
                         "messages": payload_messages,
-                        "max_tokens": 220,
+                        "max_tokens": 160,
                         "temperature": 0.7,
                         "stream": False,
                     },
@@ -898,7 +925,7 @@ def health_check():
     provider = active_llm_provider()
     return {
         "status": "ok",
-        "model": HF_CHAT_MODEL if provider == "huggingface" else MODEL_NAME,
+        "model": active_cloud_model_name(provider),
         "llm_provider": provider,
         "version": "2.4.0",
         "database": db_backend_name(),
@@ -1762,6 +1789,7 @@ async def admin_test_llm(req: AdminLlmTest):
     persona_key = req.persona if req.persona in PERSONA_INSTRUCTIONS else "warm"
     base_sys = (req.system_prompt or "").strip() or SYSTEM_PROMPT
     sys_msg = f"{base_sys} {PERSONA_INSTRUCTIONS[persona_key]}"
+    provider = active_llm_provider()
     reply = await generate_llm_reply(
         [
             {"role": "system", "content": sys_msg},
@@ -1770,8 +1798,8 @@ async def admin_test_llm(req: AdminLlmTest):
         timeout=30.0,
     )
     return {
-        "provider": active_llm_provider(),
-        "model": HF_CHAT_MODEL if active_llm_provider() == "huggingface" else MODEL_NAME,
+        "provider": provider,
+        "model": active_cloud_model_name(provider),
         "persona": persona_key,
         "reply": reply,
     }
@@ -2047,10 +2075,10 @@ async def admin_test_safety(req: AdminSafetyTest):
 def admin_config():
     provider = active_llm_provider()
     endpoint = ""
-    if provider == "openai" and LLM_API_URL:
-        endpoint = LLM_API_URL.split("/v1/")[0]
+    if provider == "openai":
+        endpoint = (LLM_API_URL or HF_ROUTER_URL).split("/v4/")[0].split("/v1/")[0]
     elif provider == "huggingface":
-        endpoint = HF_ROUTER_URL.split("/v1/")[0]
+        endpoint = HF_ROUTER_URL.split("/v4/")[0].split("/v1/")[0]
     elif provider == "ollama":
         endpoint = OLLAMA_URL.split("/api/")[0]
 
@@ -2060,7 +2088,7 @@ def admin_config():
         "database": db_backend_name(),
         "is_remote_db": IS_REMOTE_DB,
         "llm_provider": provider,
-        "model_name": HF_CHAT_MODEL if provider == "huggingface" else MODEL_NAME,
+        "model_name": active_cloud_model_name(provider),
         "llm_endpoint_host": endpoint,
         "allowed_origins": ALLOWED_ORIGINS,
         "personas": list(PERSONA_INSTRUCTIONS.keys()),
