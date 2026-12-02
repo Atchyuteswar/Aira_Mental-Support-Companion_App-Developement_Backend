@@ -330,6 +330,23 @@ def init_db():
                 updated_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS push_tokens (
+                token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'unknown',
+                updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS announcements (
+                id TEXT PRIMARY KEY,
+                target_user_id TEXT NOT NULL DEFAULT 'all',
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         # Safe additive column migrations for existing databases
         for alter_sql in (
             "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",

@@ -2146,3 +2146,209 @@ def admin_export_snapshot():
             for u in users
         ],
     }
+
+
+# --- Push & Admin Broadcast Notifications ---
+class PushTokenRegisterRequest(BaseModel):
+    user_id: str = ""
+    token: str
+    platform: str = "unknown"
+
+
+class AdminSendNotificationRequest(BaseModel):
+    title: str
+    body: str
+    target_user_id: str = "all"
+
+
+@app.post("/notifications/register-token", dependencies=[Depends(verify_app_secret)])
+def register_push_token(
+    req: PushTokenRegisterRequest,
+    authed: Optional[dict] = Depends(get_optional_user),
+):
+    uid = resolve_user_id(req.user_id, authed)
+    token = req.token.strip()
+    if not token or len(token) < 12:
+        raise HTTPException(status_code=400, detail="Valid push token is required")
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO push_tokens (token, user_id, platform, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(token) DO UPDATE SET
+                user_id = excluded.user_id,
+                platform = excluded.platform,
+                updated_at = excluded.updated_at
+            """,
+            (token, uid, (req.platform or "unknown").strip()[:24], now),
+        )
+    return {"registered": True, "user_id": uid}
+
+
+@app.get("/notifications/inbox", dependencies=[Depends(verify_app_secret)])
+def get_notification_inbox(
+    user_id: str = "",
+    limit: int = 15,
+    authed: Optional[dict] = Depends(get_optional_user),
+):
+    uid = resolve_user_id(user_id, authed) if (user_id or authed) else ""
+    lim = max(1, min(limit, 50))
+    with get_db() as conn:
+        if uid:
+            rows = conn.execute(
+                """
+                SELECT id, target_user_id, title, body, created_at
+                FROM announcements
+                WHERE target_user_id = 'all' OR target_user_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (uid, lim),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, target_user_id, title, body, created_at
+                FROM announcements
+                WHERE target_user_id = 'all'
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+    return {
+        "notifications": [
+            {
+                "id": r[0],
+                "target_user_id": r[1],
+                "title": r[2],
+                "body": r[3],
+                "created_at": r[4],
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.get("/admin/notifications", dependencies=[Depends(verify_admin_key)])
+def admin_list_notifications(limit: int = 30):
+    lim = max(1, min(limit, 100))
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, target_user_id, title, body, created_at
+            FROM announcements
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (lim,),
+        ).fetchall()
+        token_count = conn.execute("SELECT COUNT(*) FROM push_tokens").fetchone()[0]
+    return {
+        "registered_devices": int(token_count),
+        "notifications": [
+            {
+                "id": r[0],
+                "target_user_id": r[1],
+                "title": r[2],
+                "body": r[3],
+                "created_at": r[4],
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/admin/notifications/send", dependencies=[Depends(verify_admin_key)])
+async def admin_send_notification(req: AdminSendNotificationRequest):
+    title = req.title.strip()
+    body = req.body.strip()
+    target = (req.target_user_id or "all").strip() or "all"
+    if not title or not body:
+        raise HTTPException(status_code=400, detail="Title and body are required")
+
+    ann_id = f"ann-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO announcements (id, target_user_id, title, body, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (ann_id, target, title, body, now),
+        )
+        if target == "all":
+            token_rows = conn.execute("SELECT token FROM push_tokens").fetchall()
+        else:
+            token_rows = conn.execute(
+                "SELECT token FROM push_tokens WHERE user_id = ?", (target,)
+            ).fetchall()
+
+    tokens = [r[0] for r in token_rows if r[0]]
+    expo_sent = 0
+    expo_errors: List[str] = []
+
+    if tokens:
+        messages = [
+            {
+                "to": t,
+                "sound": "default",
+                "title": title,
+                "body": body,
+                "data": {"announcement_id": ann_id, "target": target},
+            }
+            for t in tokens
+        ]
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                # Expo Push API accepts up to 100 messages per batch
+                for i in range(0, len(messages), 100):
+                    batch = messages[i : i + 100]
+                    resp = await client.post(
+                        "https://exp.host/--/api/v2/push/send",
+                        headers={
+                            "Accept": "application/json",
+                            "Content-Type": "application/json",
+                        },
+                        json=batch,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json().get("data", [])
+                        for item in data:
+                            if item.get("status") == "ok":
+                                expo_sent += 1
+                            else:
+                                expo_errors.append(
+                                    str(item.get("message") or item.get("details") or "push error")
+                                )
+                    else:
+                        expo_errors.append(f"Expo Push HTTP {resp.status_code}")
+        except Exception as exc:
+            expo_errors.append(str(exc)[:180])
+
+    record_log(
+        "info",
+        "admin",
+        f"Notification sent ({target}): {title[:40]} · {expo_sent}/{len(tokens)} push",
+    )
+    return {
+        "id": ann_id,
+        "target_user_id": target,
+        "title": title,
+        "body": body,
+        "created_at": now,
+        "tokens_targeted": len(tokens),
+        "expo_sent": expo_sent,
+        "expo_errors": expo_errors[:5],
+    }
+
+
+@app.delete("/admin/notifications/{announcement_id}", dependencies=[Depends(verify_admin_key)])
+def admin_delete_notification(announcement_id: str):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM announcements WHERE id = ?", (announcement_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return {"deleted": announcement_id}
